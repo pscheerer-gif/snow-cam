@@ -1,0 +1,233 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>snow-cam</title>
+  <style>
+    body { margin: 0; min-height: 100vh; display: flex; flex-direction: column; align-items: center; justify-content: center; gap: 16px; background: #111; color: #eee; font: 16px system-ui, sans-serif; }
+    canvas { max-width: 95vw; max-height: 80vh; background: #000; border-radius: 8px; }
+    button { font: inherit; padding: 10px 20px; border: 0; border-radius: 8px; cursor: pointer; }
+    .controls { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 12px; }
+    [hidden] { display: none; }
+    canvas.movable { cursor: grab; touch-action: none; }
+    button:disabled { opacity: .4; cursor: default; }
+  </style>
+</head>
+<body>
+  <canvas id="view" width="1280" height="720"></canvas>
+  <p id="status">Waiting for camera access…</p>
+  <div class="controls">
+    <button id="reindeer" disabled aria-pressed="false">Reindeer headband: off</button>
+    <label id="sizeLabel" hidden>Size <input id="size" type="range" min="50" max="200" value="100"></label>
+    <button id="save" disabled>Save picture</button>
+  </div>
+
+  <script src="vendor/pico.js"></script>
+  <script src="vendor/facefinder.js"></script>
+  <script src="vendor/headband.js"></script>
+  <script>
+    const view = document.getElementById('view');
+    const ctx = view.getContext('2d');
+    const statusText = document.getElementById('status');
+    const saveButton = document.getElementById('save');
+    const video = document.createElement('video');
+    video.muted = true;
+    video.playsInline = true;
+
+    let flakes = [];
+
+    function newFlake(y) {
+      const size = 2 + Math.random() * 4;
+      return { x: Math.random() * view.width, y, size, speed: 30 + size * 20, phase: Math.random() * 6.28 };
+    }
+
+    // A few large flakes with six branched arms, drawn once and reused every frame.
+    function makeCrystal(branches) {
+      const c = document.createElement('canvas');
+      c.width = c.height = 128;
+      const g = c.getContext('2d');
+      g.translate(64, 64);
+      g.strokeStyle = '#fff';
+      g.lineCap = 'round';
+      g.shadowColor = 'rgba(40, 90, 160, 0.8)';
+      g.shadowBlur = 4;
+      const line = (x1, y1, x2, y2, width) => {
+        g.lineWidth = width;
+        g.beginPath();
+        g.moveTo(x1, y1);
+        g.lineTo(x2, y2);
+        g.stroke();
+      };
+      for (let arm = 0; arm < 6; arm++) {
+        line(0, 0, 0, -58, 4);
+        for (const [at, length] of branches) {
+          for (const side of [-1, 1]) line(0, -at, side * length * 0.87, -at - length * 0.5, 2.5);
+        }
+        g.rotate(Math.PI / 3);
+      }
+      return c;
+    }
+
+    const crystals = [
+      makeCrystal([[20, 12], [36, 18], [48, 9]]),
+      makeCrystal([[28, 22], [46, 11]]),
+      makeCrystal([[14, 8], [26, 12], [38, 16], [50, 8]]),
+    ];
+    let bigFlakes = [];
+
+    function newBigFlake(y) {
+      const size = 35 + Math.random() * 45;
+      return { x: Math.random() * view.width, y, size, speed: 25 + size * 0.5, phase: Math.random() * 6.28,
+        spin: (Math.random() - 0.5) * 0.8, image: crystals[Math.floor(Math.random() * crystals.length)] };
+    }
+
+    // The headband follows the face. dx/dy are your own correction (by dragging), in face widths.
+    const headband = { on: false, dx: 0, dy: 0, scale: 1 };
+    const face = { x: 0, y: 0, size: 0, found: false };
+
+    // Face detection runs on this laptop, on a small grey copy of the camera picture.
+    const classify = pico.unpack_cascade(new Int8Array(Uint8Array.from(atob(FACEFINDER), (ch) => ch.charCodeAt(0)).buffer));
+    const remember = pico.instantiate_detection_memory(5);
+    const small = document.createElement('canvas');
+    const smallCtx = small.getContext('2d', { willReadFrequently: true });
+
+    function findFace() {
+      small.width = 320;
+      small.height = Math.round(320 * view.height / view.width);
+      smallCtx.setTransform(-1, 0, 0, 1, small.width, 0); // mirrored, like the screen
+      smallCtx.drawImage(video, 0, 0, small.width, small.height);
+      const rgba = smallCtx.getImageData(0, 0, small.width, small.height).data;
+      const grey = new Uint8Array(small.width * small.height);
+      for (let i = 0; i < grey.length; i++) grey[i] = (2 * rgba[4 * i] + 7 * rgba[4 * i + 1] + rgba[4 * i + 2]) / 10;
+      const image = { pixels: grey, nrows: small.height, ncols: small.width, ldim: small.width };
+      const params = { shiftfactor: 0.1, minsize: 40, maxsize: small.height, scalefactor: 1.1 };
+      const hits = pico.cluster_detections(remember(pico.run_cascade(image, classify, params)), 0.2)
+        .filter((hit) => hit[3] > 50)
+        .sort((a, b) => b[2] - a[2]); // the biggest face is the one in front
+      if (!hits.length) return;
+      const [row, column, size] = hits[0];
+      const zoom = view.width / small.width;
+      const ease = face.found ? 0.4 : 1; // smooths out jitter
+      face.x += (column * zoom - face.x) * ease;
+      face.y += (row * zoom - face.y) * ease;
+      face.size += (size * zoom - face.size) * ease;
+      face.found = true;
+    }
+
+    function headbandPlace() {
+      // The head is about 560 photo pixels wide. The top of the band goes on the top of the head.
+      const unit = headband.scale * face.size * 1.1 / 560;
+      return { unit, x: face.x, y: face.y - 0.62 * face.size };
+    }
+
+    const headbandImage = new Image();
+    headbandImage.src = HEADBAND;
+
+    function drawHeadband() {
+      const { unit, x, y } = headbandPlace();
+      // In the photo, the top of the band is at (505, 436).
+      ctx.drawImage(headbandImage, x + headband.dx * face.size - 505 * unit, y + headband.dy * face.size - 436 * unit,
+        headbandImage.width * unit, headbandImage.height * unit);
+    }
+
+    let last = 0;
+    let lastSearch = 0;
+    function draw(time) {
+      const seconds = Math.min((time - last) / 1000, 0.05);
+      last = time;
+
+      if (headband.on && time - lastSearch > 60) {
+        lastSearch = time;
+        findFace();
+      }
+
+      // Mirrored, like a mirror; the saved picture looks the same as the screen.
+      ctx.save();
+      ctx.scale(-1, 1);
+      ctx.drawImage(video, -view.width, 0, view.width, view.height);
+      ctx.restore();
+
+      ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
+      for (const f of flakes) {
+        f.y += f.speed * seconds;
+        f.x += Math.sin(time / 800 + f.phase) * 20 * seconds;
+        if (f.y > view.height + f.size) Object.assign(f, newFlake(-f.size));
+        ctx.beginPath();
+        ctx.arc(f.x, f.y, f.size, 0, 6.29);
+        ctx.fill();
+      }
+      if (headband.on) drawHeadband();
+
+      for (const f of bigFlakes) {
+        f.y += f.speed * seconds;
+        f.x += Math.sin(time / 1200 + f.phase) * 15 * seconds;
+        if (f.y > view.height + f.size) Object.assign(f, newBigFlake(-f.size));
+        ctx.save();
+        ctx.translate(f.x, f.y);
+        ctx.rotate(f.phase + time / 1000 * f.spin);
+        ctx.drawImage(f.image, -f.size / 2, -f.size / 2, f.size, f.size);
+        ctx.restore();
+      }
+      requestAnimationFrame(draw);
+    }
+
+    async function start() {
+      try {
+        video.srcObject = await navigator.mediaDevices.getUserMedia({ video: { width: 1280, height: 720 }, audio: false });
+        await video.play();
+      } catch (error) {
+        statusText.textContent = 'No camera picture. Allow camera access for this page, then reload.';
+        return;
+      }
+      view.width = video.videoWidth;
+      view.height = video.videoHeight;
+      flakes = Array.from({ length: 200 }, () => newFlake(Math.random() * view.height));
+      bigFlakes = Array.from({ length: 12 }, () => newBigFlake(Math.random() * view.height));
+      Object.assign(face, { x: view.width / 2, y: view.height * 0.55, size: view.width / 4 });
+      reindeerButton.disabled = false;
+      statusText.textContent = 'Nothing is stored unless you press the button.';
+      saveButton.disabled = false;
+      requestAnimationFrame(draw);
+    }
+
+    const reindeerButton = document.getElementById('reindeer');
+    const sizeLabel = document.getElementById('sizeLabel');
+    const sizeInput = document.getElementById('size');
+
+    reindeerButton.addEventListener('click', () => {
+      headband.on = !headband.on;
+      reindeerButton.textContent = 'Reindeer headband: ' + (headband.on ? 'on' : 'off');
+      reindeerButton.setAttribute('aria-pressed', headband.on);
+      sizeLabel.hidden = !headband.on;
+      view.classList.toggle('movable', headband.on);
+      statusText.textContent = headband.on
+        ? 'The headband follows your face. Drag on the picture to adjust how it sits.'
+        : 'Nothing is stored unless you press the button.';
+    });
+    sizeInput.addEventListener('input', () => { headband.scale = sizeInput.value / 100; });
+
+    function moveHeadband(event) {
+      if (!headband.on || !(event.buttons & 1)) return;
+      const box = view.getBoundingClientRect();
+      const place = headbandPlace();
+      headband.dx = ((event.clientX - box.left) * view.width / box.width - place.x) / face.size;
+      headband.dy = ((event.clientY - box.top) * view.height / box.height - place.y) / face.size;
+    }
+    view.addEventListener('pointerdown', (event) => { view.setPointerCapture(event.pointerId); moveHeadband(event); });
+    view.addEventListener('pointermove', moveHeadband);
+
+    saveButton.addEventListener('click', () => {
+      view.toBlob((blob) => {
+        const link = document.createElement('a');
+        link.href = URL.createObjectURL(blob);
+        link.download = 'snow-cam-' + new Date().toISOString().replace(/[:.]/g, '-') + '.png';
+        link.click();
+        setTimeout(() => URL.revokeObjectURL(link.href), 1000);
+      }, 'image/png');
+    });
+
+    start();
+  </script>
+</body>
+</html>

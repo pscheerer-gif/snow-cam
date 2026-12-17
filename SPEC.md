@@ -6,7 +6,7 @@ Me, on my own laptop.
 
 ## What it does
 
-It shows the live picture from my laptop camera and lets snow fall over it. When I like what I see, I can save the picture with a button.
+It shows the live picture from my laptop camera and lets snow fall over it, including a few large, detailed snowflakes. I can switch on a reindeer headband that follows my face. When I like what I see, I can save the picture with a button.
 
 ## Data
 
