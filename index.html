@@ -2,6 +2,8 @@
 <html lang="en">
 <head>
   <meta charset="utf-8">
+  <!-- Blocks every connection to the internet, including the usage statistics MediaPipe would send. -->
+  <meta http-equiv="Content-Security-Policy" content="default-src 'none'; script-src 'self' file: 'unsafe-inline' 'wasm-unsafe-eval'; style-src 'unsafe-inline'; img-src data: blob:; media-src blob: mediastream:; connect-src blob: data:">
   <meta name="viewport" content="width=device-width, initial-scale=1">
   <title>snow-cam</title>
   <style>
@@ -11,6 +13,7 @@
     .controls { display: flex; flex-wrap: wrap; justify-content: center; align-items: center; gap: 12px; }
     [hidden] { display: none; }
     canvas.movable { cursor: grab; touch-action: none; }
+    #status { margin: 0; padding: 6px 12px; border-radius: 8px; background: rgba(0, 0, 0, .75); }
     button:disabled { opacity: .4; cursor: default; }
   </style>
 </head>
@@ -20,6 +23,7 @@
   <div class="controls">
     <button id="reindeer" disabled aria-pressed="false">Reindeer headband: off</button>
     <label id="sizeLabel" hidden>Size <input id="size" type="range" min="50" max="200" value="100"></label>
+    <button id="collage" disabled aria-pressed="false">Collage background: off</button>
     <button id="save" disabled>Save picture</button>
   </div>
 
@@ -143,10 +147,14 @@
       }
 
       // Mirrored, like a mirror; the saved picture looks the same as the screen.
-      ctx.save();
-      ctx.scale(-1, 1);
-      ctx.drawImage(video, -view.width, 0, view.width, view.height);
-      ctx.restore();
+      if (background.on) {
+        drawWithCollage();
+      } else {
+        ctx.save();
+        ctx.scale(-1, 1);
+        ctx.drawImage(video, -view.width, 0, view.width, view.height);
+        ctx.restore();
+      }
 
       ctx.fillStyle = 'rgba(255, 255, 255, 0.85)';
       for (const f of flakes) {
@@ -188,6 +196,7 @@
       reindeerButton.disabled = false;
       statusText.textContent = 'Nothing is stored unless you press the button.';
       saveButton.disabled = false;
+      collageButton.disabled = false;
       requestAnimationFrame(draw);
     }
 
@@ -225,6 +234,92 @@
         link.click();
         setTimeout(() => URL.revokeObjectURL(link.href), 1000);
       }, 'image/png');
+    });
+
+    // Collage behind you: MediaPipe finds the person, everything else is replaced. Runs on this laptop.
+    const collageButton = document.getElementById('collage');
+    const background = { on: false, segmenter: null, tiles: document.createElement('canvas') };
+    const person = document.createElement('canvas');
+    const personCtx = person.getContext('2d');
+    const mask = document.createElement('canvas');
+    const maskCtx = mask.getContext('2d');
+
+    function loadScript(src) {
+      return new Promise((resolve, reject) => {
+        const script = document.createElement('script');
+        script.src = src;
+        script.onload = resolve;
+        script.onerror = () => reject(new Error(src + ' could not be loaded'));
+        document.head.append(script);
+      });
+    }
+    const fromBase64 = (text) => Uint8Array.from(atob(text), (ch) => ch.charCodeAt(0));
+
+    async function loadBackground() {
+      for (const name of ['vision_bundle', 'vision_wasm', 'segmenter_model', 'collage']) await loadScript('vendor/' + name + '.js');
+      const picture = new Image();
+      picture.src = COLLAGE;
+      await picture.decode();
+      background.tiles.width = view.width;
+      background.tiles.height = view.height;
+      const width = view.width / 6;
+      const height = width * picture.height / picture.width;
+      const tilesCtx = background.tiles.getContext('2d');
+      for (let x = 0; x < view.width; x += width) {
+        for (let y = 0; y < view.height; y += height) tilesCtx.drawImage(picture, x, y, width + 1, height + 1);
+      }
+      const wasm = URL.createObjectURL(new Blob([fromBase64(VISION_WASM)], { type: 'application/wasm' }));
+      // Loaded here because MediaPipe's own loader asks for a cross-origin check, which a local file cannot pass.
+      await loadScript('vendor/vision_wasm_internal.js');
+      background.segmenter = await vision.ImageSegmenter.createFromOptions(
+        { wasmLoaderPath: '', wasmBinaryPath: wasm },
+        { baseOptions: { modelAssetBuffer: fromBase64(SEGMENTER_MODEL) }, runningMode: 'VIDEO',
+          outputConfidenceMasks: true, outputCategoryMask: false });
+    }
+
+    // Draws the collage and then you on top of it, instead of the plain camera picture.
+    function drawWithCollage() {
+      background.segmenter.segmentForVideo(video, performance.now(), (result) => {
+        const found = result.confidenceMasks[0];
+        if (mask.width !== found.width || mask.height !== found.height) {
+          mask.width = found.width;
+          mask.height = found.height;
+        }
+        const sure = found.getAsFloat32Array();
+        const pixels = maskCtx.createImageData(mask.width, mask.height);
+        // A short ramp instead of a hard edge.
+        for (let i = 0; i < sure.length; i++) pixels.data[4 * i + 3] = (sure[i] - 0.3) * 640;
+        maskCtx.putImageData(pixels, 0, 0);
+      });
+      person.width = view.width;
+      person.height = view.height;
+      personCtx.drawImage(video, 0, 0, view.width, view.height);
+      personCtx.globalCompositeOperation = 'destination-in';
+      personCtx.drawImage(mask, 0, 0, view.width, view.height);
+      ctx.drawImage(background.tiles, 0, 0);
+      ctx.save();
+      ctx.scale(-1, 1);
+      ctx.drawImage(person, -view.width, 0);
+      ctx.restore();
+    }
+
+    collageButton.addEventListener('click', async () => {
+      if (!background.segmenter) {
+        collageButton.disabled = true;
+        statusText.textContent = 'Loading the collage background…';
+        try {
+          await loadBackground();
+        } catch (error) {
+          console.error(error);
+          statusText.textContent = 'The collage background could not be loaded.';
+          return;
+        }
+        collageButton.disabled = false;
+        statusText.textContent = 'Nothing is stored unless you press the button.';
+      }
+      background.on = !background.on;
+      collageButton.textContent = 'Collage background: ' + (background.on ? 'on' : 'off');
+      collageButton.setAttribute('aria-pressed', background.on);
     });
 
     start();
